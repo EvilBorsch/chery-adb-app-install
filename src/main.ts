@@ -31,6 +31,11 @@ type InstallResult = {
   steps: Step[];
 };
 
+type DeviceOwnerResult = {
+  enabled: boolean;
+  steps: Step[];
+};
+
 const app = document.querySelector<HTMLDivElement>("#app");
 
 if (!app) {
@@ -91,8 +96,16 @@ app.innerHTML = `
     </section>
 
     <section class="actions">
-      <button id="installNormalApk" class="primary" type="button" disabled>Установить приложение и выдать все права</button>
-      <button id="installCarApk" class="danger" type="button" disabled>Установить приложение с правом управления авто (вам это скорее всего не надо)</button>
+      <button id="installNormalApk" class="primary" type="button" disabled>Установить приложение (для всех остальных приложений)</button>
+      <button id="installCarApk" class="danger" type="button" disabled>Установить лаунчер и выдать Device Owner (используйте только для лаунчера)</button>
+    </section>
+
+    <section class="launcher-owner">
+      <div class="launcher-owner-text">
+        <h2>Tenet Launcher — права Device Owner</h2>
+        <p>Если Tenet Launcher уже установлен и обновлён по воздуху в машине, переустанавливать его не нужно. Нажмите кнопку — права Device Owner выдадутся без сброса Bluetooth, карт и входов в приложениях.</p>
+      </div>
+      <button id="grantLauncherOwner" class="danger" type="button">Выдать Device Owner для Tenet Launcher</button>
     </section>
 
     <section class="app-manager">
@@ -120,6 +133,7 @@ const checkDeviceButton = document.querySelector<HTMLButtonElement>("#checkDevic
 const pickApkButton = document.querySelector<HTMLButtonElement>("#pickApk")!;
 const installNormalApkButton = document.querySelector<HTMLButtonElement>("#installNormalApk")!;
 const installCarApkButton = document.querySelector<HTMLButtonElement>("#installCarApk")!;
+const grantLauncherOwnerButton = document.querySelector<HTMLButtonElement>("#grantLauncherOwner")!;
 const loadAppsButton = document.querySelector<HTMLButtonElement>("#loadApps")!;
 const grantAllAppButton = document.querySelector<HTMLButtonElement>("#grantAllApp")!;
 const uninstallAppButton = document.querySelector<HTMLButtonElement>("#uninstallApp")!;
@@ -135,6 +149,7 @@ function render() {
   pickApkButton.disabled = busy;
   installNormalApkButton.disabled = busy || !selectedApk;
   installCarApkButton.disabled = busy || !selectedApk;
+  grantLauncherOwnerButton.disabled = busy;
   loadAppsButton.disabled = busy;
   grantAllAppButton.disabled = busy || !selectedPackage;
   uninstallAppButton.disabled = busy || !selectedPackage;
@@ -284,11 +299,36 @@ installNormalApkButton.addEventListener("click", () => installSelectedApk(false)
 
 installCarApkButton.addEventListener("click", () => {
   const confirmed = window.confirm(
-    "Этот режим может сделать приложение Device Owner, очистить данные Bluetooth и выдать расширенные ADB-права. Продолжить?"
+    "Используйте эту кнопку ТОЛЬКО для установки Tenet Launcher.\n" +
+      "Будут выданы расширенные права и статус Device Owner. Если на ГУ есть активные аккаунты (Bluetooth, Яндекс и др.), " +
+      "они будут временно приостановлены на 2–3 секунды без сброса данных, карт и входов. Продолжить?"
   );
   if (confirmed) {
     installSelectedApk(true);
   }
+});
+
+grantLauncherOwnerButton.addEventListener("click", () => {
+  const confirmed = window.confirm(
+    "Выдать права Device Owner уже установленному Tenet Launcher?\n" +
+      "Удалять лаунчер не нужно. Bluetooth и приложения с аккаунтами на пару секунд временно переподключатся " +
+      "без потери данных, сопряжений и входов. Продолжить?"
+  );
+  if (!confirmed) {
+    return;
+  }
+
+  runBusy(async () => {
+    addStep("info", "Выдаю права Device Owner для Tenet Launcher (com.tenet.launcher)");
+    const result = await invoke<DeviceOwnerResult>("grant_launcher_device_owner");
+    addSteps(result.steps);
+    if (result.enabled) {
+      addStep("info", "Готово: Device Owner выдан для Tenet Launcher");
+    } else {
+      addStep("warn", "Device Owner не был включён — проверьте сообщения выше в журнале");
+    }
+    await refreshDevice();
+  });
 });
 
 function installSelectedApk(carManagement: boolean) {

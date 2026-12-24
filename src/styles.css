@@ -150,6 +150,35 @@ h1 {
   border-color: #971d14;
 }
 
+.launcher-owner {
+  align-items: center;
+  background: #ffffff;
+  border: 1px solid #e5b4b0;
+  border-radius: 8px;
+  display: flex;
+  gap: 16px;
+  justify-content: space-between;
+  padding: 16px 18px;
+  flex-wrap: wrap;
+}
+
+.launcher-owner-text {
+  display: grid;
+  flex: 1 1 360px;
+  gap: 4px;
+}
+
+.launcher-owner-text h2 {
+  font-size: 16px;
+  font-weight: 700;
+}
+
+.launcher-owner-text p {
+  color: #4b5563;
+  font-size: 13.5px;
+  line-height: 1.45;
+}
+
 .device-panel {
   display: grid;
   gap: 1px;
@@ -344,6 +373,14 @@ h1 {
 
   .actions button {
     flex-basis: 100%;
+  }
+
+  .launcher-owner {
+    padding: 14px;
+  }
+
+  .launcher-owner button {
+    width: 100%;
   }
 
   .drop-zone {

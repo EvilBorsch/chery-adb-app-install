@@ -54,6 +54,8 @@ const AXML_START_ELEMENT: usize = 0x0102;
 
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(120);
 const INSTALL_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const LAUNCHER_PACKAGE: &str = "com.tenet.launcher";
+const MAX_ACCOUNT_DISABLE_ROUNDS: usize = 10;
 
 #[derive(Clone, Serialize)]
 struct Step {
@@ -82,6 +84,12 @@ struct PickedApk {
 #[derive(Serialize)]
 struct InstallResult {
     package_name: String,
+    steps: Vec<Step>,
+}
+
+#[derive(Serialize)]
+struct DeviceOwnerResult {
+    enabled: bool,
     steps: Vec<Step>,
 }
 
@@ -122,6 +130,7 @@ pub fn run() {
             check_device,
             install_apk,
             grant_all_permissions,
+            grant_launcher_device_owner,
             list_uninstallable_packages,
             uninstall_package,
             pick_apk_mobile
@@ -197,22 +206,6 @@ fn install_apk_inner(
     run_adb_checked(&adb, ["push", path_arg(&helper).as_str(), remote_helper])?;
     run_adb_checked(&adb, ["shell", "chmod", "644", remote_helper])?;
 
-    // Сессионный установщик не умеет ставить поверх («Attempt to re-install without first
-    // uninstalling»), а данные прошлой версии не дадут поставить APK с другой подписью.
-    if let Some(package) = package_hint.as_deref() {
-        if is_package_installed(&adb, package)? {
-            log.info(format!("Снимаю установленную версию {package}"));
-            let output = run_adb_checked(&adb, ["shell", "pm", "uninstall", package])?;
-            if !output.stdout.lines().any(|line| line.trim() == "Success") {
-                return Err(InstallerError::Message(format!(
-                    "Не удалось удалить установленную версию {package}.\n{}{}",
-                    output.stdout, output.stderr
-                )));
-            }
-            append_output(log, output);
-        }
-    }
-
     log.info("Устанавливаю APK через PackageInstaller.Session");
     let marker = format!(
         "desaysv-install-{}",
@@ -230,19 +223,58 @@ fn install_apk_inner(
         "CLASSPATH={remote_helper} /system/bin/app_process /system/bin LocalInstall {remote_apk} {}",
         INSTALL_TIMEOUT.as_secs()
     );
+
+    // Сначала ставим поверх существующей версии без удаления — так сохраняются данные, карты
+    // и активный статус Device Owner. Удаляем старую версию и повторяем только если Android
+    // отклонил обновление из-за другой подписи или более старой версии APK.
     let started = Instant::now();
-    let output = run_adb(&adb, ["shell", install_cmd.as_str()])?;
-    let failure = (!output.success || !helper_succeeded(&output.stdout)).then(|| {
+    let mut output = run_adb(&adb, ["shell", install_cmd.as_str()])?;
+    let mut helper_ok = output.success && helper_succeeded(&output.stdout);
+    let mut package_hint = helper_package(&output.stdout)
+        .filter(|package| is_safe_package_name(package))
+        .map(ToOwned::to_owned)
+        .or(package_hint);
+
+    if !helper_ok && needs_uninstall_before_retry(&output.stdout) {
+        if let Some(package) = package_hint.as_deref() {
+            if is_package_installed(&adb, package)? {
+                if current_device_owner(&adb)?.as_deref() == Some(package) {
+                    append_output(log, output);
+                    return Err(InstallerError::Message(format!(
+                        "Пакет {package} сейчас является Device Owner — Android запрещает удалять его \
+                         для установки с другой подписью или даунгрейда. Сначала снимите права Device Owner \
+                         в настройках лаунчера, затем повторите установку."
+                    )));
+                }
+                log.info(format!(
+                    "Обновление поверх не подошло (другая подпись или более старая версия) — снимаю {package} и ставлю начисто"
+                ));
+                append_output(log, output);
+                let uninstall = run_adb_checked(&adb, ["shell", "pm", "uninstall", package])?;
+                if !uninstall.stdout.lines().any(|line| line.trim() == "Success") {
+                    return Err(InstallerError::Message(format!(
+                        "Не удалось удалить установленную версию {package}.\n{}{}",
+                        uninstall.stdout, uninstall.stderr
+                    )));
+                }
+                append_output(log, uninstall);
+                output = run_adb(&adb, ["shell", install_cmd.as_str()])?;
+                helper_ok = output.success && helper_succeeded(&output.stdout);
+                package_hint = helper_package(&output.stdout)
+                    .filter(|p| is_safe_package_name(p))
+                    .map(ToOwned::to_owned)
+                    .or(package_hint);
+            }
+        }
+    }
+
+    let failure = (!helper_ok).then(|| {
         failure_summary(
             &output.stdout,
             output.code,
             INSTALL_TIMEOUT.as_secs(),
         )
     });
-    let package_hint = helper_package(&output.stdout)
-        .filter(|package| is_safe_package_name(package))
-        .map(ToOwned::to_owned)
-        .or(package_hint);
     append_output(log, output);
     if let Some(reason) = failure {
         let diagnostics = collect_install_diagnostics(&adb, &marker);
@@ -279,7 +311,7 @@ fn install_apk_inner(
     grant_all_permissions_inner(&adb, &package_name, log)?;
     if car_management {
         apply_vehicle_management_inner(&adb, &package_name, log)?;
-        apply_device_owner_inner(&adb, &package_name, log)?;
+        let _ = apply_device_owner_inner(&adb, &package_name, log)?;
     }
 
     run_adb_optional(
@@ -326,6 +358,56 @@ fn grant_all_permissions(app: AppHandle, package_name: String) -> Result<Vec<Ste
 }
 
 #[tauri::command(async)]
+fn grant_launcher_device_owner(app: AppHandle) -> Result<DeviceOwnerResult> {
+    let adb = transport::connect(&app)?;
+    if !is_package_installed(&adb, LAUNCHER_PACKAGE)? {
+        return Err(InstallerError::Message(format!(
+            "Tenet Launcher ({LAUNCHER_PACKAGE}) не установлен на ГУ."
+        )));
+    }
+
+    let candidates = device_admin_candidates(&adb, LAUNCHER_PACKAGE)?;
+    if candidates.is_empty() {
+        return Err(InstallerError::Message(
+            "Установленная версия Tenet Launcher ещё не поддерживает Device Owner. \
+             Сначала обновите лаунчер по воздуху в машине, затем повторите."
+                .to_string(),
+        ));
+    }
+
+    let mut log = WorkLog::new();
+    grant_all_permissions_inner(&adb, LAUNCHER_PACKAGE, &mut log)?;
+    apply_vehicle_management_inner(&adb, LAUNCHER_PACKAGE, &mut log)?;
+    let enabled = apply_device_owner_inner(&adb, LAUNCHER_PACKAGE, &mut log)?;
+
+    if enabled {
+        run_adb_optional(
+            &adb,
+            ["shell", "am", "force-stop", LAUNCHER_PACKAGE],
+            &mut log,
+        );
+        run_adb_optional(
+            &adb,
+            [
+                "shell",
+                "monkey",
+                "-p",
+                LAUNCHER_PACKAGE,
+                "-c",
+                "android.intent.category.LAUNCHER",
+                "1",
+            ],
+            &mut log,
+        );
+    }
+
+    Ok(DeviceOwnerResult {
+        enabled,
+        steps: log.steps,
+    })
+}
+
+#[tauri::command(async)]
 fn list_uninstallable_packages(app: AppHandle) -> Result<Vec<String>> {
     let adb = transport::connect(&app)?;
 
@@ -352,6 +434,13 @@ fn uninstall_package(app: AppHandle, package_name: String) -> Result<Vec<Step>> 
     if !is_package_installed(&adb, &package_name)? {
         return Err(InstallerError::Message(format!(
             "Package is not installed: {package_name}"
+        )));
+    }
+
+    if current_device_owner(&adb)?.as_deref() == Some(package_name.as_str()) {
+        return Err(InstallerError::Message(format!(
+            "Нельзя удалить {package_name}, пока у него активны права Device Owner. \
+             Сначала снимите права Device Owner в настройках приложения."
         )));
     }
 
@@ -668,35 +757,282 @@ fn extract_notification_listener_candidates(
     }
 }
 
-fn apply_device_owner_inner(adb: &AdbTarget, package_name: &str, log: &mut WorkLog) -> Result<()> {
-    log.info("Applying Device Owner mode");
+fn apply_device_owner_inner(adb: &AdbTarget, package_name: &str, log: &mut WorkLog) -> Result<bool> {
+    log.info("Выдаю права Device Owner");
+
+    if let Some(existing) = current_device_owner(adb)? {
+        if existing == package_name {
+            log.info(format!("Device Owner уже активен для {package_name}"));
+            return Ok(true);
+        }
+        log.warn(format!(
+            "На ГУ уже назначен другой Device Owner ({existing}). Сначала снимите его в том приложении."
+        ));
+        return Ok(false);
+    }
 
     let candidates = device_admin_candidates(adb, package_name)?;
     if candidates.is_empty() {
         log.warn(format!(
-            "No DeviceAdmin receiver found for package: {package_name}"
+            "В {package_name} не найден компонент DeviceAdminReceiver (если это старая версия лаунчера — сначала обновите его по воздуху)"
         ));
-        return Ok(());
+        return Ok(false);
     }
 
+    // Первая попытка — вчистую, не трогая Bluetooth и установленные приложения.
+    let (enabled, blocked_by_accounts) = try_set_device_owner(adb, package_name, &candidates, log)?;
+    if enabled {
+        return Ok(true);
+    }
+    if !blocked_by_accounts {
+        log.warn(
+            "Не удалось выдать Device Owner (причина не в аккаунтах — смотрите вывод dpm выше).",
+        );
+        return Ok(false);
+    }
+
+    // Android 11 запрещает dpm set-device-owner при наличии активных аккаунтов (Bluetooth PBAP,
+    // Яндекс Навигатор, Яндекс Музыка и т.д.). Временный pm disable-user скрывает аутентификаторы
+    // из RegisteredServicesCache без pm clear — данные, карты, Bluetooth-пары и входы сохраняются.
+    log.info("Мешают активные аккаунты — временно приостанавливаю их аутентификаторы без сброса данных");
+    let mut disabled_packages: Vec<String> = Vec::new();
+    let mut bluetooth_disabled = false;
+
+    let retry_result = (|| -> Result<bool> {
+        for _ in 0..MAX_ACCOUNT_DISABLE_ROUNDS {
+            let dump = run_adb(adb, ["shell", "dumpsys", "account"])?;
+            let blocking: Vec<String> = parse_blocking_account_packages(&dump.stdout)
+                .into_iter()
+                .filter(|pkg| pkg != package_name && !disabled_packages.contains(pkg))
+                .collect();
+            if blocking.is_empty() {
+                break;
+            }
+            let mut disabled_any = false;
+            for pkg in blocking {
+                if is_bluetooth_package(&pkg) && !bluetooth_disabled {
+                    log.info("Временно выключаю Bluetooth (без сброса сопряжённых устройств)");
+                    run_adb_optional(adb, ["shell", "svc", "bluetooth", "disable"], log);
+                    bluetooth_disabled = true;
+                }
+                log.info(format!("Временно приостанавливаю {pkg}"));
+                let out = run_adb(adb, ["shell", "pm", "disable-user", "--user", "0", pkg.as_str()])?;
+                if out.success && !out.stdout.contains("Exception") && !out.stderr.contains("Exception") {
+                    disabled_packages.push(pkg);
+                    disabled_any = true;
+                } else {
+                    log.warn(format!(
+                        "Не удалось приостановить {pkg}: {}{}",
+                        out.stdout.trim(),
+                        out.stderr.trim()
+                    ));
+                }
+            }
+            if !disabled_any {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(600));
+        }
+
+        // Запасной мягкий шаг: если в dumpsys account остался Bluetooth-аккаунт (pbapsink),
+        // а его пакет не удалось отключить, выключаем BT-службу на пару секунд.
+        if !bluetooth_disabled {
+            let dump = run_adb(adb, ["shell", "dumpsys", "account"])?;
+            if parse_active_account_types(&dump.stdout)
+                .iter()
+                .any(|t| t.to_ascii_lowercase().contains("bluetooth") || t.contains("pbap"))
+            {
+                log.info("Временно выключаю Bluetooth для снятия PBAP-аккаунта");
+                run_adb_optional(adb, ["shell", "svc", "bluetooth", "disable"], log);
+                bluetooth_disabled = true;
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        }
+
+        let (ok, _) = try_set_device_owner(adb, package_name, &candidates, log)?;
+        Ok(ok)
+    })();
+
+    // Всегда возвращаем все временно отключённые пакеты и Bluetooth, даже если dpm упал.
+    if !disabled_packages.is_empty() || bluetooth_disabled {
+        log.info("Возвращаю временно приостановленные пакеты (данные и входы сохранены)");
+    }
+    for pkg in disabled_packages.iter().rev() {
+        run_adb_optional(adb, ["shell", "pm", "enable", pkg.as_str()], log);
+    }
+    if bluetooth_disabled {
+        run_adb_optional(adb, ["shell", "svc", "bluetooth", "enable"], log);
+    }
+
+    match retry_result {
+        Ok(true) => Ok(true),
+        Ok(false) => {
+            if let Ok(dump) = run_adb(adb, ["shell", "dumpsys", "account"]) {
+                let remaining = parse_active_account_types(&dump.stdout);
+                if !remaining.is_empty() {
+                    log.warn(format!(
+                        "Оставшиеся аккаунты в системе: {}",
+                        remaining.join(", ")
+                    ));
+                }
+            }
+            log.warn("Device Owner не удалось включить. Подробности ошибки Android — выше в журнале.");
+            Ok(false)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn try_set_device_owner(
+    adb: &AdbTarget,
+    package_name: &str,
+    candidates: &[String],
+    log: &mut WorkLog,
+) -> Result<(bool, bool)> {
+    let mut blocked_by_accounts = false;
     for component in candidates {
-        log.info(format!("Trying Device Owner receiver: {component}"));
+        log.info(format!("Назначаю Device Owner: {component}"));
         let output = run_adb(
             adb,
             ["shell", "dpm", "set-device-owner", component.as_str()],
         )?;
+        let combined = format!("{}\n{}", output.stdout, output.stderr);
+        if is_accounts_error(&combined) {
+            blocked_by_accounts = true;
+        }
+        let succeeded_text = output.stdout.contains("Success: Device owner set to");
         append_output(log, output);
-        let verify = run_adb(adb, ["shell", "dpm", "get-device-owner"])?;
-        if verify.success && verify.stdout.contains(package_name) {
-            log.info(format!("Device Owner enabled: {component}"));
-            return Ok(());
+        if succeeded_text || current_device_owner(adb)?.as_deref() == Some(package_name) {
+            log.info(format!("Device Owner включён: {component}"));
+            return Ok((true, false));
+        }
+    }
+    Ok((false, blocked_by_accounts))
+}
+
+fn current_device_owner(adb: &AdbTarget) -> Result<Option<String>> {
+    // В Android 11 нет команды `dpm get-device-owner` — читаем состояние из dumpsys device_policy.
+    let dump = run_adb(adb, ["shell", "dumpsys", "device_policy"])?;
+    if !dump.success {
+        return Ok(None);
+    }
+    Ok(parse_device_owner(&dump.stdout))
+}
+
+fn parse_device_owner(dumpsys_output: &str) -> Option<String> {
+    let mut in_block = false;
+    let mut header_indent = 0usize;
+
+    for line in dumpsys_output.lines() {
+        let indent = line.len() - line.trim_start().len();
+        let trimmed = line.trim();
+
+        if !in_block {
+            if let Some(rest) = trimmed.strip_prefix("Device Owner:") {
+                let rest = rest.trim();
+                if let Some(pkg) = extract_component_package(rest) {
+                    return Some(pkg);
+                }
+                in_block = true;
+                header_indent = indent;
+            }
+            continue;
+        }
+
+        if trimmed.is_empty() || indent <= header_indent {
+            break;
+        }
+        if let Some(pkg) = trimmed.strip_prefix("package=") {
+            let pkg = pkg.trim();
+            if is_safe_package_name(pkg) {
+                return Some(pkg.to_string());
+            }
+        }
+        if let Some(admin) = trimmed.strip_prefix("admin=") {
+            if let Some(pkg) = extract_component_package(admin.trim()) {
+                return Some(pkg);
+            }
         }
     }
 
-    log.warn(
-        "Device Owner was not enabled. Android may already be provisioned or have another owner.",
-    );
-    Ok(())
+    None
+}
+
+fn extract_component_package(text: &str) -> Option<String> {
+    let start = text.find("ComponentInfo{")?;
+    let inside = &text[start + "ComponentInfo{".len()..];
+    let end = inside.find('}')?;
+    let component = &inside[..end];
+    let pkg = component.split('/').next()?.trim();
+    is_safe_package_name(pkg).then(|| pkg.to_string())
+}
+
+fn parse_active_account_types(dumpsys_account: &str) -> Vec<String> {
+    let mut types = Vec::new();
+    for line in dumpsys_account.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("Account {") {
+            continue;
+        }
+        if let Some(after_type) = trimmed.split("type=").nth(1) {
+            let acct_type = after_type
+                .split(|ch| ch == '}' || ch == ',' || ch == ' ')
+                .next()
+                .unwrap_or("")
+                .trim();
+            if !acct_type.is_empty() {
+                push_unique(&mut types, acct_type.to_string());
+            }
+        }
+    }
+    types
+}
+
+fn parse_blocking_account_packages(dumpsys_account: &str) -> Vec<String> {
+    let active_types = parse_active_account_types(dumpsys_account);
+    if active_types.is_empty() {
+        return Vec::new();
+    }
+
+    let mut packages = Vec::new();
+    for line in dumpsys_account.lines() {
+        let trimmed = line.trim();
+        if !trimmed.contains("AuthenticatorDescription {") || !trimmed.contains("ComponentInfo{") {
+            continue;
+        }
+        let Some(after_type) = trimmed.split("AuthenticatorDescription {type=").nth(1) else {
+            continue;
+        };
+        let acct_type = after_type
+            .split(|ch| ch == '}' || ch == ',')
+            .next()
+            .unwrap_or("")
+            .trim();
+        if !active_types.iter().any(|active| active == acct_type) {
+            continue;
+        }
+        if let Some(pkg) = extract_component_package(trimmed) {
+            push_unique(&mut packages, pkg);
+        }
+    }
+
+    packages
+}
+
+fn needs_uninstall_before_retry(helper_stdout: &str) -> bool {
+    helper_stdout.contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE")
+        || helper_stdout.contains("INSTALL_FAILED_VERSION_DOWNGRADE")
+        || helper_stdout.contains("INSTALL_FAILED_ALREADY_EXISTS")
+        || helper_stdout.contains("INSTALL_FAILED_CONFLICTING_PROVIDER")
+}
+
+fn is_accounts_error(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("already some accounts") || lower.contains("accounts on the device")
+}
+
+fn is_bluetooth_package(pkg: &str) -> bool {
+    pkg == "com.android.bluetooth" || pkg.to_ascii_lowercase().contains("bluetooth")
 }
 
 fn device_admin_candidates(adb: &AdbTarget, package_name: &str) -> Result<Vec<String>> {
@@ -1075,4 +1411,77 @@ fn append_output(log: &mut WorkLog, output: CommandOutput) {
 
 fn path_arg(path: &Path) -> String {
     path.display().to_string()
+}
+
+#[cfg(test)]
+mod device_owner_tests {
+    use super::*;
+
+    #[test]
+    fn parses_device_owner_from_android_11_dumpsys() {
+        let dump = "\
+Current Device Policy Manager state:
+  Device Owner: 
+    admin=ComponentInfo{com.tenet.launcher/com.tenet.launcher.install.TenetDeviceAdminReceiver}
+    name=
+    package=com.tenet.launcher
+    isOrganizationOwnedDevice=true
+    User ID: 0
+
+  Enabled Device Admins (User 0, provisioningState: 3):
+";
+        assert_eq!(parse_device_owner(dump), Some("com.tenet.launcher".to_string()));
+    }
+
+    #[test]
+    fn returns_none_when_no_device_owner_set() {
+        let dump = "\
+Current Device Policy Manager state:
+
+  Enabled Device Admins (User 0, provisioningState: 0):
+    mPasswordOwner=-1
+";
+        assert_eq!(parse_device_owner(dump), None);
+    }
+
+    #[test]
+    fn maps_only_active_accounts_to_authenticator_packages() {
+        let dump = "\
+User UserInfo{0:Driver:c13}:
+  Accounts: 2
+    Account {name=AA:BB:CC:DD:EE:FF, type=com.android.bluetooth.pbapsink}
+    Account {name=user@ya.ru, type=com.tenet.ypassport}
+
+  Accounts History
+    1, action_account_add, 2026-12-24, 10073, accounts, com.tenet.ypassport
+
+  RegisteredServicesCache: 3 services
+    ServiceInfo: AuthenticatorDescription {type=com.android.bluetooth.pbapsink}, ComponentInfo{com.android.bluetooth/com.android.bluetooth.pbapclient.PbapClientAccountAuthenticatorService}, uid 1002
+    ServiceInfo: AuthenticatorDescription {type=com.tenet.ypassport}, ComponentInfo{ru.yandex.yandexnavi/com.yandex.passport.internal.core.auth.AuthenticationService}, uid 10073
+    ServiceInfo: AuthenticatorDescription {type=com.yandex.passport}, ComponentInfo{ru.yandex.music/com.yandex.passport.internal.core.auth.AuthenticationService}, uid 10080
+";
+        assert_eq!(
+            parse_blocking_account_packages(dump),
+            vec![
+                "com.android.bluetooth".to_string(),
+                "ru.yandex.yandexnavi".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn detects_uninstall_retry_conditions_and_accounts_error() {
+        assert!(needs_uninstall_before_retry(
+            "LOCALINSTALL_MESSAGE=INSTALL_FAILED_UPDATE_INCOMPATIBLE: signatures do not match"
+        ));
+        assert!(needs_uninstall_before_retry(
+            "LOCALINSTALL_MESSAGE=INSTALL_FAILED_VERSION_DOWNGRADE"
+        ));
+        assert!(!needs_uninstall_before_retry(
+            "LOCALINSTALL_MESSAGE=INSTALL_FAILED_INSUFFICIENT_STORAGE"
+        ));
+        assert!(is_accounts_error(
+            "java.lang.IllegalStateException: Not allowed to set the device owner because there are already some accounts on the device"
+        ));
+    }
 }

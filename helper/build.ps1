@@ -28,6 +28,7 @@ $temporaryApk = Join-Path $buildDir 'localinstall.apk'
 & (Join-Path $buildTools 'aapt2.exe') link --manifest (Join-Path $PSScriptRoot 'AndroidManifest.xml') -I $androidJar -o $temporaryApk
 if ($LASTEXITCODE -ne 0) { throw 'aapt2 failed' }
 
+Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $archive = [System.IO.Compression.ZipFile]::Open($temporaryApk, [System.IO.Compression.ZipArchiveMode]::Update)
 try {

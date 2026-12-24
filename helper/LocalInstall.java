@@ -50,6 +50,16 @@ public final class LocalInstall {
             PackageInstaller.SessionParams params = new PackageInstaller.SessionParams(
                     PackageInstaller.SessionParams.MODE_FULL_INSTALL);
             params.setSize(apk.length());
+            // Разрешаем установку поверх существующего пакета (в том числе активного Device Owner)
+            // без предварительного pm uninstall и потери данных приложения.
+            try {
+                java.lang.reflect.Field installFlags =
+                        PackageInstaller.SessionParams.class.getDeclaredField("installFlags");
+                installFlags.setAccessible(true);
+                installFlags.setInt(params, installFlags.getInt(params) | 0x00000002);
+            } catch (Throwable ignored) {
+                // На нестандартной прошивке скроем ошибку рефлексии и оставим штатный путь.
+            }
             int sessionId = installer.createSession(params);
             System.out.println("LOCALINSTALL_SESSION=" + sessionId);
             session = installer.openSession(sessionId);
