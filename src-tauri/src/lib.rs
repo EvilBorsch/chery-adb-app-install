@@ -1,6 +1,5 @@
 use serde::Serialize;
 use std::{
-    ffi::OsStr,
     fs,
     io::{self, Read},
     path::{Path, PathBuf},
@@ -56,6 +55,20 @@ const INSTALL_TIMEOUT: Duration = Duration::from_secs(120);
 const INSTALL_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const LAUNCHER_PACKAGE: &str = "com.tenet.launcher";
 const MAX_ACCOUNT_DISABLE_ROUNDS: usize = 10;
+const BLUETOOTH_START_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
+const BLUETOOTH_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Выполнение команд adb на ГУ. Сценарии обращаются к ГУ через него, поэтому проверяются без машины.
+#[cfg_attr(test, mockall::automock)]
+trait HeadUnit {
+    fn run(&self, args: &[String]) -> Result<CommandOutput>;
+}
+
+impl HeadUnit for AdbTarget {
+    fn run(&self, args: &[String]) -> Result<CommandOutput> {
+        transport::run_adb(self, args)
+    }
+}
 
 #[derive(Clone, Serialize)]
 struct Step {
@@ -456,7 +469,7 @@ fn uninstall_package(app: AppHandle, package_name: String) -> Result<Vec<Step>> 
 const MOCK_LOCATION_ATTEMPTS: usize = 4;
 
 fn grant_manifest_permissions(
-    adb: &AdbTarget,
+    adb: &dyn HeadUnit,
     package_name: &str,
     log: &mut WorkLog,
 ) -> Result<()> {
@@ -476,7 +489,7 @@ fn grant_manifest_permissions(
 
 /// Отказ appops — это норма: часть операций не существует на конкретной версии Android,
 /// часть неприменима к приложению. Поэтому в журнал пишем только то, что реально выдалось.
-fn set_appops(adb: &AdbTarget, package_name: &str, ops: &[&str], log: &mut WorkLog) -> Result<()> {
+fn set_appops(adb: &dyn HeadUnit, package_name: &str, ops: &[&str], log: &mut WorkLog) -> Result<()> {
     for &op in ops {
         let output = run_adb(adb, ["shell", "appops", "set", package_name, op, "allow"])?;
         if output.success {
@@ -494,7 +507,7 @@ fn set_appops(adb: &AdbTarget, package_name: &str, ops: &[&str], log: &mut WorkL
 /// Установка большого APK доезжает асинхронно, и appop, выданный на недоустановленный
 /// пакет, теряется молча: adb shell об этом не сообщает никак. Поэтому здесь читаем
 /// фактическое состояние и повторяем выдачу, пока оно не станет allow.
-fn verify_mock_location(adb: &AdbTarget, package_name: &str, log: &mut WorkLog) -> Result<()> {
+fn verify_mock_location(adb: &dyn HeadUnit, package_name: &str, log: &mut WorkLog) -> Result<()> {
     let mut mock_state = String::new();
     for attempt in 0..MOCK_LOCATION_ATTEMPTS {
         if attempt > 0 {
@@ -578,7 +591,7 @@ const ALL_APPOPS: &[&str] = &[
 ];
 
 fn grant_all_permissions_inner(
-    adb: &AdbTarget,
+    adb: &dyn HeadUnit,
     package_name: &str,
     log: &mut WorkLog,
 ) -> Result<()> {
@@ -646,13 +659,13 @@ fn grant_all_permissions_inner(
     Ok(())
 }
 
-fn apply_vehicle_preinstall(adb: &AdbTarget, log: &mut WorkLog) {
+fn apply_vehicle_preinstall(adb: &dyn HeadUnit, log: &mut WorkLog) {
     log.info("Applying vehicle integration pre-install flag");
     run_adb_optional(adb, ["shell", "setprop", "persist.sys.sv.isl", "true"], log);
 }
 
 fn apply_vehicle_management_inner(
-    adb: &AdbTarget,
+    adb: &dyn HeadUnit,
     package_name: &str,
     log: &mut WorkLog,
 ) -> Result<()> {
@@ -714,7 +727,7 @@ fn apply_vehicle_management_inner(
     Ok(())
 }
 
-fn notification_listener_candidates(adb: &AdbTarget, package_name: &str) -> Result<Vec<String>> {
+fn notification_listener_candidates(adb: &dyn HeadUnit, package_name: &str) -> Result<Vec<String>> {
     let mut candidates = Vec::new();
     let query = run_adb(
         adb,
@@ -757,7 +770,7 @@ fn extract_notification_listener_candidates(
     }
 }
 
-fn apply_device_owner_inner(adb: &AdbTarget, package_name: &str, log: &mut WorkLog) -> Result<bool> {
+fn apply_device_owner_inner(adb: &dyn HeadUnit, package_name: &str, log: &mut WorkLog) -> Result<bool> {
     log.info("Выдаю права Device Owner");
 
     if let Some(existing) = current_device_owner(adb)? {
@@ -795,8 +808,8 @@ fn apply_device_owner_inner(adb: &AdbTarget, package_name: &str, log: &mut WorkL
     // Яндекс Навигатор, Яндекс Музыка и т.д.). Временный pm disable-user скрывает аутентификаторы
     // из RegisteredServicesCache без pm clear — данные, карты, Bluetooth-пары и входы сохраняются.
     log.info("Мешают активные аккаунты — временно приостанавливаю их аутентификаторы без сброса данных");
+    let bluetooth_was_on = is_bluetooth_on(adb)?;
     let mut disabled_packages: Vec<String> = Vec::new();
-    let mut bluetooth_disabled = false;
 
     let retry_result = (|| -> Result<bool> {
         for _ in 0..MAX_ACCOUNT_DISABLE_ROUNDS {
@@ -810,11 +823,6 @@ fn apply_device_owner_inner(adb: &AdbTarget, package_name: &str, log: &mut WorkL
             }
             let mut disabled_any = false;
             for pkg in blocking {
-                if is_bluetooth_package(&pkg) && !bluetooth_disabled {
-                    log.info("Временно выключаю Bluetooth (без сброса сопряжённых устройств)");
-                    run_adb_optional(adb, ["shell", "svc", "bluetooth", "disable"], log);
-                    bluetooth_disabled = true;
-                }
                 log.info(format!("Временно приостанавливаю {pkg}"));
                 let out = run_adb(adb, ["shell", "pm", "disable-user", "--user", "0", pkg.as_str()])?;
                 if out.success && !out.stdout.contains("Exception") && !out.stderr.contains("Exception") {
@@ -834,34 +842,19 @@ fn apply_device_owner_inner(adb: &AdbTarget, package_name: &str, log: &mut WorkL
             std::thread::sleep(Duration::from_millis(600));
         }
 
-        // Запасной мягкий шаг: если в dumpsys account остался Bluetooth-аккаунт (pbapsink),
-        // а его пакет не удалось отключить, выключаем BT-службу на пару секунд.
-        if !bluetooth_disabled {
-            let dump = run_adb(adb, ["shell", "dumpsys", "account"])?;
-            if parse_active_account_types(&dump.stdout)
-                .iter()
-                .any(|t| t.to_ascii_lowercase().contains("bluetooth") || t.contains("pbap"))
-            {
-                log.info("Временно выключаю Bluetooth для снятия PBAP-аккаунта");
-                run_adb_optional(adb, ["shell", "svc", "bluetooth", "disable"], log);
-                bluetooth_disabled = true;
-                std::thread::sleep(Duration::from_secs(2));
-            }
-        }
-
         let (ok, _) = try_set_device_owner(adb, package_name, &candidates, log)?;
         Ok(ok)
     })();
 
     // Всегда возвращаем все временно отключённые пакеты и Bluetooth, даже если dpm упал.
-    if !disabled_packages.is_empty() || bluetooth_disabled {
+    if !disabled_packages.is_empty() {
         log.info("Возвращаю временно приостановленные пакеты (данные и входы сохранены)");
     }
     for pkg in disabled_packages.iter().rev() {
         run_adb_optional(adb, ["shell", "pm", "enable", pkg.as_str()], log);
     }
-    if bluetooth_disabled {
-        run_adb_optional(adb, ["shell", "svc", "bluetooth", "enable"], log);
+    if bluetooth_was_on && disabled_packages.iter().any(|pkg| is_bluetooth_package(pkg)) {
+        restart_bluetooth(adb, log);
     }
 
     match retry_result {
@@ -883,8 +876,37 @@ fn apply_device_owner_inner(adb: &AdbTarget, package_name: &str, log: &mut WorkL
     }
 }
 
+/// После `pm enable` служба Bluetooth сама не поднимается: Android пробует перезапустить её один
+/// раз, пока пакет ещё выключен. `svc bluetooth enable` на ГУ не работает — у shell в прошивке
+/// DesaySV нет BLUETOOTH_ADMIN. Зато Android включает Bluetooth при любом изменении
+/// airplane_mode_on, если режим полёта выключен. Удалённая настройка равна 0, поэтому сам режим
+/// полёта при этом не включается.
+fn restart_bluetooth(adb: &dyn HeadUnit, log: &mut WorkLog) {
+    log.info("Включаю Bluetooth");
+    run_adb_optional(adb, ["shell", "settings", "delete", "global", "airplane_mode_on"], log);
+    run_adb_optional(adb, ["shell", "settings", "put", "global", "airplane_mode_on", "0"], log);
+
+    let started = Instant::now();
+    while started.elapsed() < BLUETOOTH_START_TIMEOUT {
+        std::thread::sleep(BLUETOOTH_POLL_INTERVAL);
+        if is_bluetooth_on(adb).unwrap_or(false) {
+            log.info("Bluetooth снова включён, сопряжённые телефоны сохранены");
+            return;
+        }
+    }
+    log.warn(
+        "Bluetooth не включился сам. Включите его в настройках ГУ или перезагрузите ГУ — \
+         сопряжённые телефоны сохранены.",
+    );
+}
+
+fn is_bluetooth_on(adb: &dyn HeadUnit) -> Result<bool> {
+    let dump = run_adb(adb, ["shell", "dumpsys", "bluetooth_manager"])?;
+    Ok(dump.stdout.lines().any(|line| line.trim() == "enabled: true"))
+}
+
 fn try_set_device_owner(
-    adb: &AdbTarget,
+    adb: &dyn HeadUnit,
     package_name: &str,
     candidates: &[String],
     log: &mut WorkLog,
@@ -910,7 +932,7 @@ fn try_set_device_owner(
     Ok((false, blocked_by_accounts))
 }
 
-fn current_device_owner(adb: &AdbTarget) -> Result<Option<String>> {
+fn current_device_owner(adb: &dyn HeadUnit) -> Result<Option<String>> {
     // В Android 11 нет команды `dpm get-device-owner` — читаем состояние из dumpsys device_policy.
     let dump = run_adb(adb, ["shell", "dumpsys", "device_policy"])?;
     if !dump.success {
@@ -1035,7 +1057,7 @@ fn is_bluetooth_package(pkg: &str) -> bool {
     pkg == "com.android.bluetooth" || pkg.to_ascii_lowercase().contains("bluetooth")
 }
 
-fn device_admin_candidates(adb: &AdbTarget, package_name: &str) -> Result<Vec<String>> {
+fn device_admin_candidates(adb: &dyn HeadUnit, package_name: &str) -> Result<Vec<String>> {
     let mut candidates = Vec::new();
 
     let query = run_adb(
@@ -1121,7 +1143,7 @@ fn push_unique(values: &mut Vec<String>, value: String) {
     }
 }
 
-fn requested_permissions(adb: &AdbTarget, package_name: &str) -> Result<Vec<String>> {
+fn requested_permissions(adb: &dyn HeadUnit, package_name: &str) -> Result<Vec<String>> {
     let output = run_adb_checked(adb, ["shell", "dumpsys", "package", package_name])?;
     let text = output.stdout;
     let mut in_requested = false;
@@ -1147,18 +1169,19 @@ fn requested_permissions(adb: &AdbTarget, package_name: &str) -> Result<Vec<Stri
     Ok(permissions)
 }
 
-fn run_adb<I, S>(adb: &AdbTarget, args: I) -> Result<CommandOutput>
+fn run_adb<I, S>(adb: &dyn HeadUnit, args: I) -> Result<CommandOutput>
 where
     I: IntoIterator<Item = S>,
-    S: AsRef<OsStr>,
+    S: Into<String>,
 {
-    transport::run_adb(adb, args)
+    let args: Vec<String> = args.into_iter().map(Into::into).collect();
+    adb.run(&args)
 }
 
-fn run_adb_checked<I, S>(adb: &AdbTarget, args: I) -> Result<CommandOutput>
+fn run_adb_checked<I, S>(adb: &dyn HeadUnit, args: I) -> Result<CommandOutput>
 where
     I: IntoIterator<Item = S>,
-    S: AsRef<OsStr>,
+    S: Into<String>,
 {
     let output = run_adb(adb, args)?;
     if output.success {
@@ -1171,10 +1194,10 @@ where
     }
 }
 
-fn run_adb_optional<I, S>(adb: &AdbTarget, args: I, log: &mut WorkLog)
+fn run_adb_optional<I, S>(adb: &dyn HeadUnit, args: I, log: &mut WorkLog)
 where
     I: IntoIterator<Item = S>,
-    S: AsRef<OsStr>,
+    S: Into<String>,
 {
     match run_adb(adb, args) {
         Ok(output) if output.success => {}
@@ -1186,7 +1209,7 @@ where
     }
 }
 
-fn list_packages(adb: &AdbTarget) -> Result<Vec<String>> {
+fn list_packages(adb: &dyn HeadUnit) -> Result<Vec<String>> {
     let output = run_adb_checked(adb, ["shell", "pm", "list", "packages"])?;
     let text = output.stdout;
     Ok(text
@@ -1195,7 +1218,7 @@ fn list_packages(adb: &AdbTarget) -> Result<Vec<String>> {
         .collect())
 }
 
-fn is_package_installed(adb: &AdbTarget, package_name: &str) -> Result<bool> {
+fn is_package_installed(adb: &dyn HeadUnit, package_name: &str) -> Result<bool> {
     let output = run_adb_checked(adb, ["shell", "pm", "list", "packages", package_name])?;
     Ok(output
         .stdout
@@ -1211,7 +1234,7 @@ fn is_safe_package_name(package_name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_'))
 }
 
-fn collect_install_diagnostics(adb: &AdbTarget, marker: &str) -> String {
+fn collect_install_diagnostics(adb: &dyn HeadUnit, marker: &str) -> String {
     let mut sections = Vec::new();
     for (label, args) in [
         ("Модель ГУ", vec!["shell", "getprop", "ro.product.model"]),
@@ -1386,7 +1409,7 @@ fn le_u32(data: &[u8], offset: usize) -> usize {
     ]) as usize
 }
 
-pub(crate) fn adb_shell_prop(adb: &AdbTarget, prop: &str) -> Result<String> {
+pub(crate) fn adb_shell_prop(adb: &dyn HeadUnit, prop: &str) -> Result<String> {
     let output = run_adb_checked(adb, ["shell", "getprop", prop])?;
     Ok(output.stdout.trim().to_string())
 }
@@ -1412,6 +1435,13 @@ fn append_output(log: &mut WorkLog, output: CommandOutput) {
 fn path_arg(path: &Path) -> String {
     path.display().to_string()
 }
+
+#[cfg(test)]
+mod device_owner_scenarios;
+
+#[cfg(all(test, desktop, feature = "e2e"))]
+#[path = "../../e2e/device_owner.rs"]
+mod e2e;
 
 #[cfg(test)]
 mod device_owner_tests {

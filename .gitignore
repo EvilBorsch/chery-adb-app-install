@@ -3,6 +3,7 @@ dist/
 src-tauri/target/
 src-tauri/gen/schemas/
 helper/build/
+e2e/build/
 
 .env
 .env.*

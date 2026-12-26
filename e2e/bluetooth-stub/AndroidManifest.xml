@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.android.bluetooth">
+    <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="30" />
+    <application android:label="Bluetooth">
+        <service android:name=".btservice.AdapterService" android:exported="true">
+            <intent-filter>
+                <action android:name="android.bluetooth.IBluetooth" />
+            </intent-filter>
+        </service>
+        <service android:name=".pbapclient.PbapClientAccountAuthenticatorService" android:exported="true">
+            <intent-filter>
+                <action android:name="android.accounts.AccountAuthenticator" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accounts.AccountAuthenticator"
+                android:resource="@xml/authenticator" />
+        </service>
+    </application>
+</manifest>

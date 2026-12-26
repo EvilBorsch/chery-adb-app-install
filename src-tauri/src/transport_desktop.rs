@@ -23,7 +23,7 @@ const ADB_BUNDLE: &[u8] = include_bytes!("../binaries/adb-windows.zip");
 const ADB_BUNDLE: &[u8] = include_bytes!("../binaries/adb-linux.zip");
 
 pub(crate) struct AdbTarget {
-    path: PathBuf,
+    pub(crate) path: PathBuf,
     pub(crate) serial: String,
 }
 

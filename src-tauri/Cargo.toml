@@ -1,6 +1,6 @@
 [package]
 name = "desaysv-apk-installer"
-version = "1.5.0"
+version = "1.5.1"
 description = "APK installer for DesaySV Android head units"
 authors = ["EvilBorsch"]
 edition = "2021"
@@ -8,6 +8,10 @@ edition = "2021"
 [lib]
 name = "desaysv_apk_installer_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+# Проверка на эмуляторе ГУ, см. e2e/README.md
+e2e = []
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -19,6 +23,9 @@ tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 thiserror = "2"
 zip = "4"
+
+[dev-dependencies]
+mockall = "0.13"
 
 [profile.release]
 strip = true
