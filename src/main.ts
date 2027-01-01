@@ -102,8 +102,8 @@ app.innerHTML = `
 
     <section class="launcher-owner">
       <div class="launcher-owner-text">
-        <h2>Tenet Launcher — права Device Owner</h2>
-        <p>Если Tenet Launcher уже установлен и обновлён по воздуху в машине, переустанавливать его не нужно. Нажмите кнопку — права Device Owner выдадутся без сброса Bluetooth, карт и входов в приложениях.</p>
+        <h2>Tenet Launcher — все права и Device Owner</h2>
+        <p>Если Tenet Launcher уже стоит в машине, переустанавливать его не нужно. Кнопка выдаст ему все недостающие права, доступ к уведомлениям (через него приборка показывает песню из любого плеера) и Device Owner. Bluetooth, карты и входы в приложениях сохранятся.</p>
       </div>
       <button id="grantLauncherOwner" class="danger" type="button">Выдать Device Owner для Tenet Launcher</button>
     </section>
@@ -310,7 +310,7 @@ installCarApkButton.addEventListener("click", () => {
 
 grantLauncherOwnerButton.addEventListener("click", () => {
   const confirmed = window.confirm(
-    "Выдать права Device Owner уже установленному Tenet Launcher?\n" +
+    "Выдать установленному Tenet Launcher все права и Device Owner?\n" +
       "Удалять лаунчер не нужно. Bluetooth и приложения с аккаунтами на пару секунд временно переподключатся " +
       "без потери данных, сопряжений и входов. Продолжить?"
   );
@@ -319,7 +319,7 @@ grantLauncherOwnerButton.addEventListener("click", () => {
   }
 
   runBusy(async () => {
-    addStep("info", "Выдаю права Device Owner для Tenet Launcher (com.tenet.launcher)");
+    addStep("info", "Выдаю Tenet Launcher (com.tenet.launcher) все права и Device Owner");
     const result = await invoke<DeviceOwnerResult>("grant_launcher_device_owner");
     addSteps(result.steps);
     if (result.enabled) {

@@ -1,9 +1,10 @@
-"""Готовит эмулятор ГУ к e2e: ставит заглушку Bluetooth системным приложением, снимает с лаунчера
-Device Owner и ждёт, пока Bluetooth включится. Меняет только эмулятор из E2E_SERIAL.
+"""Готовит эмулятор ГУ к e2e: ставит заглушку Bluetooth системным приложением, отбирает у лаунчера
+Device Owner и все права и ждёт, пока Bluetooth включится. Меняет только эмулятор из E2E_SERIAL.
 
 Нужны E2E_SERIAL, ANDROID_SDK_ROOT и JDK 17 в PATH. Подробности — в README.md.
 """
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -20,7 +21,9 @@ ANDROID_JAR = SDK / "platforms" / "android-30" / "android.jar"
 BUILD_TOOLS = max((SDK / "build-tools").iterdir())
 # Каталог в /system/app, который не нужен для проверки: поверх него монтируется tmpfs с заглушкой.
 SYSTEM_DIR = "/system/app/Traceur"
-ADMIN = "com.tenet.launcher/.install.TenetDeviceAdminReceiver"
+LAUNCHER = "com.tenet.launcher"
+ADMIN = f"{LAUNCHER}/.install.TenetDeviceAdminReceiver"
+LISTENER = f"{LAUNCHER}/{LAUNCHER}.car.ClusterMediaListenerService"
 
 
 def run(*command):
@@ -87,6 +90,15 @@ def install_stub(apk):
     wait_until("загрузку Android", lambda: shell("getprop sys.boot_completed").strip() == "1")
 
 
+def take_rights_away():
+    """Лаунчер остаётся таким, каким его ставит файловый менеджер: без единого выданного права."""
+    package = shell(f"dumpsys package {LAUNCHER}")
+    runtime = re.findall(r"(\S+): granted=true, flags=", package)
+    for permission in {*runtime, "android.permission.WRITE_SECURE_SETTINGS", "android.permission.READ_LOGS"}:
+        shell(f"pm revoke {LAUNCHER} {permission}")
+    shell(f"cmd appops reset {LAUNCHER}; cmd notification disallow_listener {LISTENER}")
+
+
 def bluetooth_is_on():
     return "enabled: true" in shell("dumpsys bluetooth_manager")
 
@@ -97,7 +109,7 @@ def main():
         build_stub(apk)
     restart_adbd("root")
     if "Device Owner:" in shell("dumpsys device_policy"):
-        shell(f"am broadcast -f 0x01000020 -a com.tenet.launcher.DEBUG_CLEAR_DEVICE_OWNER -n {ADMIN}")
+        shell(f"am broadcast -f 0x01000020 -a {LAUNCHER}.DEBUG_CLEAR_DEVICE_OWNER -n {ADMIN}")
         wait_until("снятие Device Owner", lambda: "Device Owner:" not in shell("dumpsys device_policy"))
     if "package:com.android.bluetooth\n" not in shell("pm list packages com.android.bluetooth"):
         install_stub(apk)
@@ -105,9 +117,10 @@ def main():
         # Неудачный прошлый прогон мог оставить Bluetooth выключенным; у root право включить его есть.
         shell("svc bluetooth enable")
     wait_until("включение Bluetooth", bluetooth_is_on)
+    take_rights_away()
     # На ГУ adb работает от shell, а не от root — от этого зависит, какие команды доступны.
     restart_adbd("unroot")
-    print("Эмулятор готов: Bluetooth включён, телефон подключён, Device Owner не назначен")
+    print("Эмулятор готов: Bluetooth включён, телефон подключён, у лаунчера нет ни прав, ни Device Owner")
 
 
 if __name__ == "__main__":

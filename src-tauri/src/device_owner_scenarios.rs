@@ -1,9 +1,11 @@
-//! Выдача Device Owner на ГУ, где аккаунты мешают `dpm`. Ответы команд сняты с прошивки Tenet T8.
+//! Кнопка «Выдать Device Owner для Tenet Launcher»: права лаунчера и Device Owner на ГУ, где аккаунты
+//! мешают `dpm`. Ответы команд сняты с прошивки Tenet T8.
 
 use super::*;
 use std::sync::{Arc, Mutex};
 
-const ADMIN: &str = "com.tenet.launcher/.install.TenetDeviceAdminReceiver";
+const ADMIN: &str = "com.tenet.launcher/com.tenet.launcher.install.TenetDeviceAdminReceiver";
+const LISTENER: &str = "com.tenet.launcher/com.tenet.launcher.car.ClusterMediaListenerService";
 const BLUETOOTH: &str = "com.android.bluetooth";
 const NAVI: &str = "ru.yandex.yandexnavi";
 
@@ -16,6 +18,11 @@ struct Car {
     bluetooth_starts: bool,
     dpm_works: bool,
     device_owner: bool,
+    /// Разрешения и appops, которые есть у лаунчера.
+    rights: Vec<String>,
+    /// Android пускает к уведомлениям тех, кого разрешил shell.
+    notifications_open: bool,
+    allowed_listeners: Vec<String>,
     commands: Vec<String>,
 }
 
@@ -28,6 +35,9 @@ impl Car {
             bluetooth_starts: true,
             dpm_works: true,
             device_owner: false,
+            rights: Vec::new(),
+            notifications_open: true,
+            allowed_listeners: Vec::new(),
             commands: Vec::new(),
         }
     }
@@ -46,8 +56,41 @@ impl Car {
             self.disabled_packages.retain(|disabled| disabled != package);
             return ok(&format!("Package {package} new state: enabled\n"));
         }
+        if let Some(permission) = command.strip_prefix("pm grant com.tenet.launcher ") {
+            return self.grant_permission(permission);
+        }
+        if let Some(op) = command
+            .strip_prefix("appops set com.tenet.launcher ")
+            .and_then(|rest| rest.strip_suffix(" allow"))
+        {
+            if matches!(op, "SCHEDULE_EXACT_ALARM" | "USE_EXACT_ALARM") {
+                return (255, String::new(), format!("Error: Unknown operation string: {op}\n"));
+            }
+            self.rights.push(op.to_string());
+            return ok("");
+        }
+        if let Some(listener) = command.strip_prefix("cmd notification allow_listener ") {
+            if self.notifications_open {
+                self.allowed_listeners.push(listener.to_string());
+            }
+            return ok("");
+        }
 
         match command {
+            "pm list packages com.tenet.launcher" => ok("package:com.tenet.launcher\n"),
+            "cmd package query-services --components --query-flags 512 \
+             -a android.service.notification.NotificationListenerService com.tenet.launcher" => {
+                ok("com.tenet.launcher/.car.ClusterMediaListenerService\n")
+            }
+            "dumpsys notification" => ok(&self.dumpsys_notification()),
+            "cmd appops get com.tenet.launcher android:mock_location" => ok("MOCK_LOCATION: allow\n"),
+            "dumpsys deviceidle whitelist +com.tenet.launcher" => ok("Added: com.tenet.launcher\n"),
+            "cmd appops set com.tenet.launcher AUTO_REVOKE_PERMISSIONS_IF_UNUSED ignore"
+            | "setprop persist.sys.sv.isl true"
+            | "am force-stop com.tenet.launcher" => ok(""),
+            "monkey -p com.tenet.launcher -c android.intent.category.LAUNCHER 1" => {
+                ok("Events injected: 1\n")
+            }
             "dumpsys device_policy" if self.device_owner => ok(
                 "Current Device Policy Manager state:\n  Device Owner: \n    \
                  admin=ComponentInfo{com.tenet.launcher/com.tenet.launcher.install.TenetDeviceAdminReceiver}\n    \
@@ -56,14 +99,17 @@ impl Car {
             "dumpsys device_policy" => ok(
                 "Current Device Policy Manager state:\n\n  Enabled Device Admins (User 0, provisioningState: 0):\n",
             ),
-            "cmd package query-receivers -a android.app.action.DEVICE_ADMIN_ENABLED com.tenet.launcher" => ok(
-                "1 receivers found:\n  Receiver #0:\n    ActivityInfo:\n      \
-                 name=com.tenet.launcher.install.TenetDeviceAdminReceiver\n      packageName=com.tenet.launcher\n",
+            "cmd package query-receivers --components --query-flags 512 \
+             -a android.app.action.DEVICE_ADMIN_ENABLED com.tenet.launcher" => {
+                ok("com.tenet.launcher/.install.TenetDeviceAdminReceiver\n")
+            }
+            "dumpsys package com.tenet.launcher" => ok(
+                "    requested permissions:\n      android.permission.INTERNET\n      \
+                 android.permission.RECORD_AUDIO\n      android.permission.BLUETOOTH_CONNECT\n      \
+                 android.permission.WRITE_SECURE_SETTINGS\n      \
+                 android.permission.WRITE_EXTERNAL_STORAGE: restricted=true\n    install permissions:\n      \
+                 android.permission.INTERNET: granted=true\n",
             ),
-            "dumpsys package com.tenet.launcher" => ok(&format!(
-                "      android.app.action.DEVICE_ADMIN_ENABLED:\n        2fed181 {ADMIN} filter 51ab226\n          \
-                 Action: \"android.app.action.DEVICE_ADMIN_ENABLED\"\n",
-            )),
             "dumpsys account" => ok(&self.dumpsys_account()),
             "dumpsys bluetooth_manager" => ok(&format!(
                 "Bluetooth Status\n  enabled: {}\n  state: {}\n  address: 02:00:00:00:00:01\n  name: Tenet T8\n",
@@ -84,6 +130,41 @@ impl Car {
             }
             _ => panic!("неожиданная команда: {command}"),
         }
+    }
+
+    fn grant_permission(&mut self, permission: &str) -> (i32, String, String) {
+        let refusal = match permission {
+            "android.permission.INTERNET" => {
+                "java.lang.SecurityException: Permission android.permission.INTERNET requested by com.tenet.launcher \
+                 is not a changeable permission type\n"
+            }
+            "android.permission.BLUETOOTH_CONNECT" => {
+                "java.lang.IllegalArgumentException: Unknown permission: android.permission.BLUETOOTH_CONNECT\n"
+            }
+            _ => {
+                self.rights.push(permission.to_string());
+                return (0, String::new(), String::new());
+            }
+        };
+        (255, String::new(), format!("\nException occurred while executing 'grant':\n{refusal}"))
+    }
+
+    fn dumpsys_notification(&self) -> String {
+        let (allowed, enabled): (String, String) = match self.allowed_listeners.first() {
+            Some(listener) => (
+                format!("      {} (user: 0 isPrimary: true)\n", self.allowed_listeners.join(":")),
+                format!("      ComponentInfo{{{listener}}}\n"),
+            ),
+            None => Default::default(),
+        };
+        format!(
+            "Current Notification Manager state:\n  Notification listeners:\n    Allowed notification listeners:\n\
+             {allowed}    All notification listeners ({}) enabled for current profiles:\n{enabled}    \
+             Live notification listeners (1):\n      \
+             ComponentInfo{{android.ext.services/android.ext.services.notification.Assistant}} (user 0): \
+             android.service.notification.INotificationListener$Stub$Proxy@466c113 GUEST\n",
+            self.allowed_listeners.len()
+        )
     }
 
     /// Настройка поменялась, а режим полёта выключен — BluetoothManagerService включает Bluetooth.
@@ -156,8 +237,8 @@ impl Car {
     }
 }
 
-/// Выдаёт Device Owner лаунчеру и возвращает результат, ГУ после выдачи и предупреждения журнала.
-fn grant(car: Car) -> (bool, Car, Vec<String>) {
+/// Проводит работу установщика с ГУ и возвращает её результат и ГУ после неё.
+fn with_car<T>(car: Car, work: impl FnOnce(&dyn HeadUnit) -> T) -> (T, Car) {
     let car = Arc::new(Mutex::new(car));
     let mut head_unit = MockHeadUnit::new();
     head_unit.expect_run().returning({
@@ -174,18 +255,85 @@ fn grant(car: Car) -> (bool, Car, Vec<String>) {
         }
     });
 
-    let mut log = WorkLog::new();
-    let enabled = apply_device_owner_inner(&head_unit, LAUNCHER_PACKAGE, &mut log).unwrap();
+    let result = work(&head_unit);
     drop(head_unit);
+    (result, Arc::into_inner(car).unwrap().into_inner().unwrap())
+}
 
-    let warnings = log
-        .steps
+fn warnings(steps: Vec<Step>) -> Vec<String> {
+    steps
         .into_iter()
         .filter(|step| step.level == "warn")
         .map(|step| step.message)
-        .collect();
-    let car = Arc::into_inner(car).unwrap().into_inner().unwrap();
-    (enabled, car, warnings)
+        .collect()
+}
+
+/// Выдаёт Device Owner лаунчеру и возвращает результат, ГУ после выдачи и предупреждения журнала.
+fn grant(car: Car) -> (bool, Car, Vec<String>) {
+    let mut log = WorkLog::new();
+    let (enabled, car) =
+        with_car(car, |adb| apply_device_owner_inner(adb, LAUNCHER_PACKAGE, &mut log).unwrap());
+    (enabled, car, warnings(log.steps))
+}
+
+/// Нажимает «Выдать Device Owner для Tenet Launcher».
+fn press_button(car: Car) -> (bool, Car, Vec<String>) {
+    let (result, car) = with_car(car, |adb| grant_launcher_owner(adb).unwrap());
+    (result.enabled, car, warnings(result.steps))
+}
+
+#[test]
+fn button_gives_the_launcher_everything_it_lacks() {
+    let (enabled, car, warnings) = press_button(Car::with_accounts(&[BLUETOOTH]));
+
+    assert!(enabled);
+    assert!(car.bluetooth_on);
+    assert_eq!(car.allowed_listeners, [LISTENER]);
+    for right in [
+        "android.permission.RECORD_AUDIO",
+        "android.permission.WRITE_SECURE_SETTINGS",
+        "android.permission.WRITE_EXTERNAL_STORAGE",
+        "SYSTEM_ALERT_WINDOW",
+        "REQUEST_INSTALL_PACKAGES",
+        "android:mock_location",
+    ] {
+        assert!(car.rights.iter().any(|given| given == right), "нет {right}: {:?}", car.rights);
+    }
+    // Единственное предупреждение — отказ dpm из-за аккаунтов на первой попытке.
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(car.commands.last().unwrap().starts_with("monkey -p com.tenet.launcher"));
+}
+
+/// Device Owner выдали раньше, а песни на приборке нет: кнопку нажимают ещё раз.
+#[test]
+fn launcher_that_is_already_the_owner_gets_the_notifications() {
+    let (enabled, car, _) = press_button(Car {
+        device_owner: true,
+        ..Car::with_accounts(&[BLUETOOTH, NAVI])
+    });
+
+    assert!(enabled);
+    assert_eq!(car.allowed_listeners, [LISTENER]);
+    assert!(
+        !car.commands.iter().any(|command| command.contains("disable-user")),
+        "{:?}",
+        car.commands
+    );
+}
+
+/// allow_listener отвечает успехом, даже когда доступа нет.
+#[test]
+fn driver_is_told_if_android_does_not_open_the_notifications() {
+    let (enabled, _, warnings) = press_button(Car {
+        notifications_open: false,
+        ..Car::with_accounts(&[])
+    });
+
+    assert!(enabled);
+    assert!(
+        warnings.iter().any(|warning| warning.contains("не открыл доступ к уведомлениям")),
+        "{warnings:?}"
+    );
 }
 
 #[test]

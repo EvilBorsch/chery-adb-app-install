@@ -372,14 +372,19 @@ fn grant_all_permissions(app: AppHandle, package_name: String) -> Result<Vec<Ste
 
 #[tauri::command(async)]
 fn grant_launcher_device_owner(app: AppHandle) -> Result<DeviceOwnerResult> {
-    let adb = transport::connect(&app)?;
-    if !is_package_installed(&adb, LAUNCHER_PACKAGE)? {
+    grant_launcher_owner(&transport::connect(&app)?)
+}
+
+/// Даёт установленному лаунчеру все недостающие права, а потом Device Owner. После этого право,
+/// которое появится в новой версии, лаунчер выдаст себе сам — кроме доступа к уведомлениям.
+fn grant_launcher_owner(adb: &dyn HeadUnit) -> Result<DeviceOwnerResult> {
+    if !is_package_installed(adb, LAUNCHER_PACKAGE)? {
         return Err(InstallerError::Message(format!(
             "Tenet Launcher ({LAUNCHER_PACKAGE}) не установлен на ГУ."
         )));
     }
 
-    let candidates = device_admin_candidates(&adb, LAUNCHER_PACKAGE)?;
+    let candidates = device_admins(adb, LAUNCHER_PACKAGE)?;
     if candidates.is_empty() {
         return Err(InstallerError::Message(
             "Установленная версия Tenet Launcher ещё не поддерживает Device Owner. \
@@ -389,18 +394,18 @@ fn grant_launcher_device_owner(app: AppHandle) -> Result<DeviceOwnerResult> {
     }
 
     let mut log = WorkLog::new();
-    grant_all_permissions_inner(&adb, LAUNCHER_PACKAGE, &mut log)?;
-    apply_vehicle_management_inner(&adb, LAUNCHER_PACKAGE, &mut log)?;
-    let enabled = apply_device_owner_inner(&adb, LAUNCHER_PACKAGE, &mut log)?;
+    grant_all_permissions_inner(adb, LAUNCHER_PACKAGE, &mut log)?;
+    apply_vehicle_management_inner(adb, LAUNCHER_PACKAGE, &mut log)?;
+    let enabled = apply_device_owner_inner(adb, LAUNCHER_PACKAGE, &mut log)?;
 
     if enabled {
         run_adb_optional(
-            &adb,
+            adb,
             ["shell", "am", "force-stop", LAUNCHER_PACKAGE],
             &mut log,
         );
         run_adb_optional(
-            &adb,
+            adb,
             [
                 "shell",
                 "monkey",
@@ -634,28 +639,9 @@ fn grant_all_permissions_inner(
         log,
     );
 
-    // Доступ к уведомлениям выдаётся не appops, а отдельным списком слушателей, и только
-    // если приложение объявляет NotificationListenerService.
-    let listeners = notification_listener_candidates(adb, package_name)?;
-    if !listeners.is_empty() {
-        log.info("Разрешаю доступ к уведомлениям");
-        for component in listeners {
-            run_adb_optional(
-                adb,
-                [
-                    "shell",
-                    "cmd",
-                    "notification",
-                    "allow_listener",
-                    component.as_str(),
-                ],
-                log,
-            );
-        }
-    }
-
+    grant_notification_access(adb, package_name, log)?;
     verify_mock_location(adb, package_name, log)?;
-    log.info(format!("Все права выданы: {package_name}"));
+    log.info(format!("Выдача прав закончена: {package_name}"));
     Ok(())
 }
 
@@ -678,7 +664,6 @@ fn apply_vehicle_management_inner(
         "android.permission.ACCESS_BACKGROUND_LOCATION",
         "android.permission.WRITE_SECURE_SETTINGS",
         "android.permission.RECORD_AUDIO",
-        "android.permission.BLUETOOTH_CONNECT",
     ] {
         run_adb_optional(adb, ["shell", "pm", "grant", package_name, permission], log);
     }
@@ -698,19 +683,6 @@ fn apply_vehicle_management_inner(
         );
     }
 
-    for component in notification_listener_candidates(adb, package_name)? {
-        run_adb_optional(
-            adb,
-            [
-                "shell",
-                "cmd",
-                "notification",
-                "allow_listener",
-                component.as_str(),
-            ],
-            log,
-        );
-    }
     let whitelist_package = format!("+{package_name}");
     run_adb_optional(
         adb,
@@ -727,47 +699,78 @@ fn apply_vehicle_management_inner(
     Ok(())
 }
 
-fn notification_listener_candidates(adb: &dyn HeadUnit, package_name: &str) -> Result<Vec<String>> {
-    let mut candidates = Vec::new();
-    let query = run_adb(
+/// Компоненты приложения, которые объявляют действие, в полном виде: пакет/полное.имя.Класса.
+fn declared_components(
+    adb: &dyn HeadUnit,
+    query: &str,
+    action: &str,
+    package_name: &str,
+) -> Result<Vec<String>> {
+    let output = run_adb(
         adb,
         [
             "shell",
             "cmd",
             "package",
-            "query-services",
+            query,
+            "--components",
+            "--query-flags",
+            "512", // MATCH_DISABLED_COMPONENTS: службу включают и после выдачи прав
             "-a",
-            "android.service.notification.NotificationListenerService",
+            action,
             package_name,
         ],
     )?;
-    if query.success {
-        extract_component_candidates(package_name, &query.stdout, &mut candidates);
-    }
-
-    let dump = run_adb(adb, ["shell", "dumpsys", "package", package_name])?;
-    if dump.success {
-        extract_notification_listener_candidates(package_name, &dump.stdout, &mut candidates);
-    }
-
-    Ok(candidates)
+    Ok(output
+        .stdout
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix(&format!("{package_name}/")))
+        .filter(|class| is_safe_component_class_name(class))
+        .map(|class| match class.strip_prefix('.') {
+            Some(short) => format!("{package_name}/{package_name}.{short}"),
+            None => format!("{package_name}/{class}"),
+        })
+        .collect())
 }
 
-fn extract_notification_listener_candidates(
-    package_name: &str,
-    text: &str,
-    candidates: &mut Vec<String>,
-) {
-    let lines: Vec<&str> = text.lines().collect();
-    for (index, line) in lines.iter().enumerate() {
-        if line.contains("android.service.notification.NotificationListenerService")
-            || line.contains("android.permission.BIND_NOTIFICATION_LISTENER_SERVICE")
-        {
-            let start = index.saturating_sub(6);
-            let end = (index + 7).min(lines.len());
-            extract_component_candidates(package_name, &lines[start..end].join("\n"), candidates);
-        }
+/// Доступ к уведомлениям — отдельный список, а не appops, и на Android 11 открыть его может
+/// только shell: Device Owner сам себе его не выдаст. allow_listener отвечает успехом, даже когда
+/// ничего не разрешил, поэтому спрашиваем Android, кого он пускает на самом деле.
+fn grant_notification_access(adb: &dyn HeadUnit, package_name: &str, log: &mut WorkLog) -> Result<()> {
+    let listeners = declared_components(
+        adb,
+        "query-services",
+        "android.service.notification.NotificationListenerService",
+        package_name,
+    )?;
+    if listeners.is_empty() {
+        return Ok(());
     }
+
+    for listener in &listeners {
+        run_adb_optional(
+            adb,
+            ["shell", "cmd", "notification", "allow_listener", listener],
+            log,
+        );
+    }
+
+    let state = run_adb(adb, ["shell", "dumpsys", "notification"])?.stdout;
+    let allowed: Vec<&str> = state
+        .lines()
+        .skip_while(|line| line.trim() != "Allowed notification listeners:")
+        .take_while(|line| !line.contains("enabled for current profiles:"))
+        .flat_map(|line| line.trim().split([':', ' ']))
+        .collect();
+    if listeners.iter().all(|listener| allowed.contains(&listener.as_str())) {
+        log.info("Доступ к уведомлениям есть");
+    } else {
+        log.warn(format!(
+            "Android не открыл доступ к уведомлениям для {package_name}. \
+             Перезагрузите ГУ и выдайте права ещё раз."
+        ));
+    }
+    Ok(())
 }
 
 fn apply_device_owner_inner(adb: &dyn HeadUnit, package_name: &str, log: &mut WorkLog) -> Result<bool> {
@@ -784,7 +787,7 @@ fn apply_device_owner_inner(adb: &dyn HeadUnit, package_name: &str, log: &mut Wo
         return Ok(false);
     }
 
-    let candidates = device_admin_candidates(adb, package_name)?;
+    let candidates = device_admins(adb, package_name)?;
     if candidates.is_empty() {
         log.warn(format!(
             "В {package_name} не найден компонент DeviceAdminReceiver (если это старая версия лаунчера — сначала обновите его по воздуху)"
@@ -1057,77 +1060,13 @@ fn is_bluetooth_package(pkg: &str) -> bool {
     pkg == "com.android.bluetooth" || pkg.to_ascii_lowercase().contains("bluetooth")
 }
 
-fn device_admin_candidates(adb: &dyn HeadUnit, package_name: &str) -> Result<Vec<String>> {
-    let mut candidates = Vec::new();
-
-    let query = run_adb(
+fn device_admins(adb: &dyn HeadUnit, package_name: &str) -> Result<Vec<String>> {
+    declared_components(
         adb,
-        [
-            "shell",
-            "cmd",
-            "package",
-            "query-receivers",
-            "-a",
-            "android.app.action.DEVICE_ADMIN_ENABLED",
-            package_name,
-        ],
-    )?;
-    if query.success {
-        extract_component_candidates(package_name, &query.stdout, &mut candidates);
-    }
-
-    let dump = run_adb(adb, ["shell", "dumpsys", "package", package_name])?;
-    if dump.success {
-        extract_device_admin_candidates(package_name, &dump.stdout, &mut candidates);
-    }
-
-    Ok(candidates)
-}
-
-fn extract_device_admin_candidates(package_name: &str, text: &str, candidates: &mut Vec<String>) {
-    let lines: Vec<&str> = text.lines().collect();
-    for (index, line) in lines.iter().enumerate() {
-        if line.contains("android.app.action.DEVICE_ADMIN_ENABLED")
-            || line.contains("android.permission.BIND_DEVICE_ADMIN")
-            || line.contains("android.app.device_admin")
-        {
-            let start = index.saturating_sub(6);
-            let end = (index + 7).min(lines.len());
-            extract_component_candidates(package_name, &lines[start..end].join("\n"), candidates);
-        }
-    }
-}
-
-fn extract_component_candidates(package_name: &str, text: &str, candidates: &mut Vec<String>) {
-    for raw_token in text.split_whitespace() {
-        let token = raw_token.trim_matches(|ch: char| {
-            matches!(
-                ch,
-                '{' | '}' | '[' | ']' | '(' | ')' | ',' | ';' | ':' | '"' | '\''
-            )
-        });
-
-        if let Some(component) = normalize_component_candidate(package_name, token) {
-            push_unique(candidates, component);
-        }
-    }
-}
-
-fn normalize_component_candidate(package_name: &str, token: &str) -> Option<String> {
-    if let Some(receiver_name) = token.strip_prefix(&format!("{package_name}/")) {
-        if is_safe_component_class_name(receiver_name) {
-            return Some(format!("{package_name}/{receiver_name}"));
-        }
-    }
-
-    if token.starts_with(&format!("{package_name}."))
-        && token.len() > package_name.len() + 1
-        && is_safe_component_class_name(token)
-    {
-        return Some(format!("{package_name}/{token}"));
-    }
-
-    None
+        "query-receivers",
+        "android.app.action.DEVICE_ADMIN_ENABLED",
+        package_name,
+    )
 }
 
 fn is_safe_component_class_name(name: &str) -> bool {
